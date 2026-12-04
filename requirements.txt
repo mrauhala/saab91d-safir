@@ -1,0 +1,6 @@
+# Python 3.14 (.venv) - used by tools/*.py (Blender scripts use Blender's own Python)
+AeroSandbox==4.2.10
+NeuralFoil==0.3.3
+numpy==2.5.5
+pillow==13.0.0
+websocket-client==1.9.2

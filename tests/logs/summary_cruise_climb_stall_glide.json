@@ -1,0 +1,63 @@
+{
+ "cruise": {
+  "ias": 125.55,
+  "vs": -4.31,
+  "theta": -0.65,
+  "alpha": -1.04,
+  "elev": -0.03,
+  "rud": 0.04,
+  "beta": 0.0,
+  "rpm": 2450.08,
+  "mp": 25.98,
+  "tas_kt": 131.8,
+  "hp": 135.0,
+  "alt_ft": 3282.66,
+  "n": 200,
+  "throttle": 0.925
+ },
+ "climb": {
+  "aborted": "attitude out of bounds: phi 40.3 theta 1.2"
+ },
+ "stall": [
+  {
+   "min_ias": 56.9,
+   "end": "wing drop",
+   "stall_warn_at": 71.3,
+   "alpha_at_min": 19.8,
+   "cl_at_min": 1.23,
+   "elev_at_min": 1
+  },
+  {
+   "min_ias": 53.5,
+   "end": "wing drop",
+   "stall_warn_at": 64.6,
+   "alpha_at_min": 21.8,
+   "cl_at_min": 1.29,
+   "elev_at_min": 1
+  },
+  {
+   "min_ias": 51.8,
+   "end": "wing drop",
+   "stall_warn_at": 62.7,
+   "alpha_at_min": 10.3,
+   "cl_at_min": 1.46,
+   "elev_at_min": 0.4
+  }
+ ],
+ "glide": {
+  "ias": 76.17,
+  "vs": -2230.78,
+  "theta": -11.11,
+  "alpha": 6.15,
+  "elev": 0.07,
+  "rud": -0.03,
+  "beta": 1.58,
+  "rpm": 299.84,
+  "mp": 15.59,
+  "tas_kt": 99.93,
+  "hp": -1.64,
+  "alt_ft": 4807.31,
+  "n": 300,
+  "L_D": 4.5
+ }
+}

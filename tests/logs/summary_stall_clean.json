@@ -1,0 +1,12 @@
+{
+ "stall_clean": {
+  "min_ias": 55.3,
+  "g_at_min": 0.85,
+  "vs_1g": 59.9,
+  "end": "cannot hold altitude",
+  "stall_warn_at": 66.0,
+  "alpha_at_min": 18.2,
+  "cl_at_min": 1.31,
+  "elev_at_min": 1
+ }
+}

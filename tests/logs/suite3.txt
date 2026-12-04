@@ -1,0 +1,5 @@
+glide (AFM 81 KIAS, L/D ~11): {'ias': 80.93, 'vs': -901.25, 'theta': -0.67, 'alpha': 4.66, 'beta': -0.0, 'rud': 0.0, 'rpm': 315.21, 'cl': 0.81, 'cd': 0.06, 'tas_kt': 88.71, 'alt_ft': 5732.88, 'n': 300, 'L_D': 10.0}
+  climb   300 m @ 83 KIAS: VS 794.97 fpm (AFM 745), 169.27 hp, MP 28.5, n=540
+  climb  1000 m @ 81 KIAS: VS 668.55 fpm (AFM 643), 154.37 hp, MP 26.28, n=489
+  climb  2000 m @ 79 KIAS: VS 589.08 fpm (AFM 494), 147.59 hp, MP 23.3, n=425
+  climb  3000 m @ 78 KIAS: VS 457.99 fpm (AFM 350), 133.68 hp, MP 20.62, n=304

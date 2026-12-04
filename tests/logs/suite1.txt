@@ -1,0 +1,7 @@
+cruise @1000 m, 2450 rpm, 135.0 hp: {'ias': 125.96, 'vs': -3.55, 'theta': 0.18, 'alpha': -0.21, 'elev': -0.12, 'rud': 0.03, 'beta': 0.0, 'rpm': 2450.09, 'mp': 25.98, 'tas_kt': 132.19, 'hp': 135.0, 'alt_ft': 3282.51, 'n': 200, 'throttle': 0.925} (target 127-134 kt TAS)
+climb: ABORTED - attitude out of bounds: phi -40.4 theta -8.9
+stall clean (AFM clean 59 / T-O 57 / down 54 KIAS): {'min_ias': 57.7, 'broke': True, 'stall_warn_at': 72.3, 'alpha_at_min': 8.8, 'max_elev': 0.37}
+stall takeoff (AFM clean 59 / T-O 57 / down 54 KIAS): {'min_ias': 63.1, 'broke': True, 'stall_warn_at': None, 'alpha_at_min': 6.1, 'max_elev': 0.68}
+stall landing (AFM clean 59 / T-O 57 / down 54 KIAS): {'min_ias': 56.8, 'broke': True, 'stall_warn_at': 63.0, 'alpha_at_min': 6.3, 'max_elev': 0.65}
+glide (AFM 81 KIAS, L/D ~11): {'ias': 76.73, 'vs': -2283.71, 'theta': -10.86, 'alpha': 6.36, 'elev': -0.26, 'rud': -0.01, 'beta': 0.48, 'rpm': 315.9, 'mp': 15.21, 'tas_kt': 101.2, 'hp': -1.74, 'alt_ft': 4777.57, 'n': 300, 'L_D': 4.5}
+takeoff: ABORTED - attitude out of bounds: phi 50.0 theta -16.8

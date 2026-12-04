@@ -1,0 +1,24 @@
+{
+ "stall_flaps": [
+  {
+   "min_ias": 55.4,
+   "g_at_min": 0.97,
+   "vs_1g": 56.3,
+   "end": "cannot hold altitude",
+   "stall_warn_at": 58.8,
+   "alpha_at_min": 12.8,
+   "cl_at_min": 1.62,
+   "elev_at_min": 0.65
+  },
+  {
+   "min_ias": 54.5,
+   "g_at_min": 0.96,
+   "vs_1g": 55.7,
+   "end": "cannot hold altitude",
+   "stall_warn_at": 56.6,
+   "alpha_at_min": 11.8,
+   "cl_at_min": 1.69,
+   "elev_at_min": 0.61
+  }
+ ]
+}
