@@ -18,6 +18,7 @@ Ready-to-fly builds are attached to the [releases](../../releases): unzip into `
 | `tools/build_acf.py` | Writes the `.acf` (from Laminar's RV-10 as a template) and the lights OBJ |
 | `tools/paint_livery.py` | Livery, normal map and detail painting |
 | `tools/make_cockpit_tex.py`, `tools/cockpit_spec.py` | Instrument panel texture atlas |
+| `tools/paint_cabin.py` | Cabin surface texture (panels, coaming, walls, floor, seats) on its own UV layout, with baked AO |
 | `tools/make_afl.py` | Airfoils (NACA 23018 root, NACA 4412 tip) |
 | `tools/flighttest.py`, `tools/xpapi.py` | Flight tests driven through X-Plane's web API |
 | `make.sh` | Build script |

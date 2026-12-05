@@ -102,7 +102,9 @@ EXTERIOR_OBJS = ["safir_exterior.obj"]
 # glass last with Laminar's exterior-glass flags (8194, as their glass_out.obj)
 # flags as Laminar's C172: 1033 cockpit interior, 1080 fuselage/exterior, 64 lights-only, 8194 outside glass.
 # (Without the 1024 bit the exterior wing bled through the cabin walls in the cockpit view.)
-MISC_OBJS = [("../Saab 91D Safir_cockpit.obj", 6157), ("safir_interior.obj", 1033), ("safir_exterior.obj", 1080),
+# safir_cabin.obj: the painted cabin surfaces (walls, floor, panels, seats), same flags as the interior
+MISC_OBJS = [("../Saab 91D Safir_cockpit.obj", 6157), ("safir_interior.obj", 1033), ("safir_cabin.obj", 1033),
+             ("safir_exterior.obj", 1080),
              ("safir_lights.obj", 64), ("safir_glass.obj", 8194), ("safir_glass_inner.obj", 3)]
 
 
