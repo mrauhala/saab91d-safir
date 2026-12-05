@@ -402,14 +402,48 @@ def needles():
     return im.resize((S.CELL, S.CELL), Image.LANCZOS)
 
 
-def plate(lines, w_m, h_m, bg=(14, 14, 15), border=True):
+def compass_strip():
+    """Card of the magnetic compass drum, unrolled: 360 deg across the cell width, label L at x = (1 - L/360) W
+    (the drum is read from behind its centre, so headings increase to the left, as on a real whiskey compass)."""
+    mc = S.MAG_COMPASS
+    W = C
+    H = int(round(C * mc["h"] / (2 * math.pi * mc["r"])))
+    im = Image.new("RGBA", (W, H), (22, 22, 22, 255))
+    d = ImageDraw.Draw(im)
+    names = {0: "N", 90: "E", 180: "S", 270: "W"}
+    for deg in range(0, 360, 5):
+        x = (1 - deg / 360) * W % W
+        ln = 0.30 if deg % 10 == 0 else 0.18
+        d.line((x, H * (1 - ln), x, H), fill=(*WHITE, 255), width=2 * SS if deg % 10 == 0 else SS)
+    for deg in range(0, 360, 30):
+        x = (1 - deg / 360) * W % W
+        t = names.get(deg, str(deg // 10))
+        f = font(F_TXT, H * (0.52 if deg in names else 0.42))
+        bb = d.textbbox((0, 0), t, font=f)
+        for dx in (0, W, -W):                       # labels that straddle the seam
+            d.text((x + dx - (bb[2] + bb[0]) / 2, H * 0.36 - (bb[3] + bb[1]) / 2), t, font=f, fill=(*WHITE, 255))
+    cell = Image.new("RGBA", (C, C), (0, 0, 0, 0))
+    cell.paste(im, (0, 0))
+    return cell.resize((S.CELL, S.CELL), Image.LANCZOS)
+
+
+def psize(pid):
+    """(w, h) of a plate in metres, from cockpit_spec.PLATES (the model uses the same numbers)."""
+    return next(wh for p, _, _, wh, _ in S.PLATES if p == pid)
+
+
+def plate(lines, w_m, h_m, bg=(14, 14, 15), border=True, rules=()):
     """Black placard drawn with its true aspect ratio into the top of the cell.
-    lines = [(text, x_rel, y_rel, size_rel)]: x/y in -1..1 of the plate, size relative to plate height."""
+    lines = [(text, x_rel, y_rel, size_rel)]: x/y in -1..1 of the plate, size relative to plate height.
+    rules = [((x0, y0), (x1, y1))]: thin white lines in the same relative coordinates."""
     W, H = C, int(round(C * h_m / w_m))
     im = Image.new("RGBA", (W, H), (*bg, 255))
     d = ImageDraw.Draw(im)
     if border:
         d.rectangle((4, 4, W - 5, H - 5), outline=(*WHITE, 255), width=2 * SS)
+    for (x0, y0), (x1, y1) in rules:
+        d.line((W / 2 + x0 * W / 2, H / 2 - y0 * H / 2, W / 2 + x1 * W / 2, H / 2 - y1 * H / 2),
+               fill=(*WHITE, 255), width=SS)
     for text, x, y, s in lines:
         f = font(F_TXT, s * H)
         bb = d.textbbox((0, 0), text, font=f)
@@ -421,15 +455,28 @@ def plate(lines, w_m, h_m, bg=(14, 14, 15), border=True):
 
 
 def switch_panel():
-    cols = [("LENTO", "VALOT"), ("AS.", "VALO"), ("LASKUV.", "VAS"), ("LASKUV.", "OIK"), ("OHJ.", "VALO"),
-            ("PITOT L.", "VAS"), ("PITOT L.", "OIK"), ("GYRO-", "SYN"), ("GENE-", "RAATT."), ("AKKU", ""),
-            ("AS.VALO", "LENTOV."), ("TAULUN", "PA-M."), ("LAS.TEL.", "VAROIT.")]
-    lines = []
-    n = len(cols)
-    for i, (a, b) in enumerate(cols):
-        x = -0.92 + 1.84 * (i + 0.5) / n
-        lines += [(a, x, 0.78, 0.11), (b, x, 0.56, 0.11), ("ON", x, 0.30, 0.10), ("EI", x, -0.78, 0.10)]
-    return plate(lines, 0.30, 0.085)
+    """Switch row plate (photo SF-8): group headings over the columns, ON above / EI below each toggle;
+    LASKUVALO and PITOT LAMPO head two columns each (VAS / OIK). Columns match build_cockpit.SWITCH_ROW."""
+    n = 13
+    xs = [-0.92 + 1.84 * (i + 0.5) / n for i in range(n)]
+    half = 0.92 / n
+    groups = [(("LENTO", "VALOT"), 0, 0), (("AS.", "VALO"), 1, 1), (("LASKUVALO",), 2, 3), (("OHJ.", "VALO"), 4, 4),
+              (("PITOT LÄMPÖ",), 5, 6), (("GYRO-", "SYN-", "KOMP."), 7, 7), (("GENE-", "RAATT."), 8, 8), (("AKKU",), 9, 9),
+              (("AS.VALO", "LENTOV."), 10, 10), (("TAULUN", "PA-M."), 11, 11), (("LAS.TEL.", "VAROIT."), 12, 12)]
+    lines, rules = [], []
+    for heads, a, b in groups:
+        xc = (xs[a] + xs[b]) / 2
+        for k, t in enumerate(heads):
+            lines.append((t, xc, 0.80 - 0.17 * k - (0.08 if len(heads) == 1 else 0), 0.068))
+        if a != b:
+            lines += [("VAS", xs[a], 0.45, 0.066), ("OIK", xs[b], 0.45, 0.066)]
+        if a > 0:
+            rules.append(((xs[a] - half, 0.93), (xs[a] - half, -0.93)))
+    for i, x in enumerate(xs):
+        top, bot = ("JATK", "VILKKU") if i == 0 else ("JATK", "SIGN.") if i == 1 else ("ON", "EI")
+        lines += [(top, x, 0.20, 0.066), (bot, x, -0.80, 0.066)]
+    rules.append(((-0.95, 0.30), (0.95, 0.30)))
+    return plate(lines, *psize("switch_panel"), rules=rules)
 
 
 def palette():
@@ -459,8 +506,8 @@ def build():
     put(8, face_rpm())
     put(9, face_fuel("V"))
     put(10, face_fuel("O"))
-    put(23, plate([("BENS.", 0, 0, 0.9)], 0.022, 0.008, border=False))
-    put(24, plate([("LITR.", 0, 0, 0.9)], 0.022, 0.008, border=False))
+    put(23, plate([("BENS.", 0, 0, 0.9)], *psize("fuel_bens"), border=False))
+    put(24, plate([("LITR.", 0, 0, 0.9)], *psize("fuel_litr"), border=False))
     put(11, face_oil())
     put(12, face_mp())
     put(13, face_carb())
@@ -469,19 +516,23 @@ def build():
     put(16, overlay_dg("RADIO COMPASS"))
     put(17, switch_panel())
     put(18, plate([("LEAR  ADF", -0.55, 0.75, 0.13), ("200  300  350", 0.0, 0.35, 0.15), ("ADF", -0.80, -0.10, 0.10),
-                   ("ANT", -0.80, -0.35, 0.10), ("BFO", -0.80, -0.60, 0.10), ("TEST", 0.75, 0.60, 0.10)], 0.15, 0.075))
+                   ("ANT", -0.80, -0.35, 0.10), ("BFO", -0.80, -0.60, 0.10), ("TEST", 0.75, 0.60, 0.10)], *psize("adf_box")))
     put(19, plate([("0-M1-M2-M1+M2", -0.45, 0.70, 0.12), ("TASAVIRTA", 0.15, 0.75, 0.10), ("ON", 0.15, 0.45, 0.10),
-                   ("EI", 0.15, -0.70, 0.10), ("KÄYNNISTYS", 0.68, 0.75, 0.11)], 0.17, 0.085))
-    put(20, plate([("PYSÄKÖINTIJARRU", 0, 0.78, 0.11), ("VEDÄ", 0, 0.55, 0.09), ("OHJAAMON", -0.48, 0.15, 0.09),
-                   ("LÄMMITYS", -0.48, -0.08, 0.09), ("VEDÄ-ON", -0.48, -0.33, 0.08), ("PAINA-EI", -0.48, -0.55, 0.08),
-                   ("TUULILASIN", 0.48, 0.15, 0.09), ("LÄMMITYS", 0.48, -0.08, 0.09), ("VEDÄ-ON", 0.48, -0.33, 0.08),
-                   ("PAINA-EI", 0.48, -0.55, 0.08)], 0.11, 0.085))
+                   ("EI", 0.15, -0.70, 0.10), ("KÄYNNISTYS", 0.68, 0.75, 0.11)], *psize("ign_panel")))
+    brake = [("PYSÄKÖINTIJARRU", 0, 0.82, 0.10), ("VEDÄ", 0, 0.63, 0.085)]
+    for x, head in ((-0.5, "OHJAAMON"), (0.5, "TUULILASIN")):
+        brake += [(head, x, 0.0, 0.085), ("LÄMMITYS", x, -0.20, 0.085), ("VEDÄ-ON", x, -0.43, 0.075),
+                  ("PAINA-EI", x, -0.62, 0.075)]
+    put(20, plate(brake, *psize("brake_placard"), rules=[((0, 0.12), (0, -0.92))]))
     put(21, plate([("TÄTÄ LENTOKONETTA ON", 0, 0.55, 0.13), ("KÄSITELTÄVÄ KONEEN OHJE-", 0, 0.25, 0.13),
-                   ("KIRJAN MUKAISESTI", 0, -0.05, 0.13), ("TUPAKOINTI KIELLETTY", 0, -0.55, 0.15)], 0.12, 0.06))
-    put(22, plate([("JOS AHTOPAINE ON ALLE 0,5 ATA,", 0, 0.45, 0.22), ("VÄLTÄ KIERROSLUKUALUETTA", 0, 0.0, 0.22),
-                   ("2250-2550 r/min", 0, -0.45, 0.22)], 0.075, 0.035, border=False))
+                   ("KIRJAN MUKAISESTI", 0, -0.05, 0.13), ("TUPAKOINTI KIELLETTY", 0, -0.55, 0.15)], *psize("no_smoking")))
+    put(22, plate([("JOS AHTOPAINE", 0, 0.66, 0.15), ("ON ALLE 0,5 ATA,", 0, 0.33, 0.15),
+                   ("VÄLTÄ KIERROS-", 0, 0.0, 0.15), ("LUKUALUETTA 2250-", 0, -0.33, 0.15),
+                   ("2550 r/min", 0, -0.66, 0.15)], *psize("ahto_placard"), border=False))
     put(26, face_fuel_selector())
-    put(27, plate([("SUUTTIMEN IMUILMA", 0, 0.32, 0.36), ("VEDÄ = LÄMMIN", 0, -0.42, 0.30)], 0.080, 0.022))
+    put(27, plate([("SUUTTIMEN IMUILMA", 0, 0.32, 0.36), ("VEDÄ = LÄMMIN", 0, -0.42, 0.30)], *psize("carb_plate")))
+    put(28, plate([("PA-", 0, 0.52, 0.27), ("PAINE", 0, 0.0, 0.27), ("PIENI", 0, -0.52, 0.27)], *psize("pa_paine")))
+    put(S.MAG_COMPASS["cell"], compass_strip())
     put(S.NEEDLE_CELL, needles())
     put(S.PALETTE_CELL, palette())
     out = AIRCRAFT / "safir_cockpit.png"

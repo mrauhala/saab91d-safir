@@ -71,11 +71,19 @@ VSTAB = dict(root_le_sta=6574.0, c_root=1.42, tip_le_sta=6744.0, c_tip=0.89, z_r
              hinge=0.45, top_round=0.06)
 SPINNER = dict(tip_sta=-25.0, base_sta=235.0, r=0.158)
 PROP = dict(sta=250.0, r=0.94, r_hub=0.16, pitch=1.62)
+# z_axle: axle on the ground (static, 3-view). leg: X-Plane's extended leg, attach point to axle -
+# must equal the leg in tools/build_acf.py GEAR. The wheel hangs (leg - (z_top - z_axle)) lower when
+# extended and is pushed up by the sim's strut deflection, so it always sits where the physics puts it.
 GEAR = {
-    "nose": dict(x=0.0, sta=1400.0, z_top=-0.45, z_axle=-1.047, r=0.19, w=0.14, strut_r=0.035),
-    "main_L": dict(x=-0.89, sta=2950.0, z_top=-0.35, z_axle=-0.810, r=0.238, w=0.15, strut_r=0.04),
-    "main_R": dict(x=0.89, sta=2950.0, z_top=-0.35, z_axle=-0.810, r=0.238, w=0.15, strut_r=0.04),
+    "nose": dict(x=0.0, sta=1400.0, z_top=-0.45, z_axle=-1.047, leg=0.68, r=0.19, w=0.14, strut_r=0.035),
+    "main_L": dict(x=-0.89, sta=2950.0, z_top=-0.35, z_axle=-0.810, leg=0.54, r=0.238, w=0.15, strut_r=0.04),
+    "main_R": dict(x=0.89, sta=2950.0, z_top=-0.35, z_axle=-0.810, leg=0.54, r=0.238, w=0.15, strut_r=0.04),
 }
+
+
+def oleo_stroke(g):
+    """How far the wheel hangs below its static (3-view) position with the strut fully extended."""
+    return g["leg"] - (g["z_top"] - g["z_axle"])
 
 
 # =========================================================================== helpers
@@ -579,19 +587,25 @@ def build_gear(m_metal, m_tyre):
     for name, g in GEAR.items():
         top = Vector((g["x"], Y(g["sta"]), g["z_top"]))
         axle = Vector((g["x"], Y(g["sta"]), g["z_axle"]))
-        bm = bmesh.new()
+        # upper strut (fixed to the leg) + piston with fork / axle stub (slides with the oleo)
+        stroke = oleo_stroke(g)
+        bm, bp = bmesh.new(), bmesh.new()
         if name == "nose":
-            cylinder(bm, top, axle + Vector((0, 0, g["r"] + 0.05)), g["strut_r"])
+            crown = axle + Vector((0, 0, g["r"] + 0.06))
+            cylinder(bm, top, crown - Vector((0, 0, 0.01)), g["strut_r"])
+            cylinder(bp, crown, crown + Vector((0, 0, stroke + 0.12)), 0.024, n=12)
             for s in (-1, 1):   # fork legs
-                cylinder(bm, axle + Vector((s * (g["w"] / 2 + 0.02), 0, g["r"] + 0.06)),
+                cylinder(bp, axle + Vector((s * (g["w"] / 2 + 0.02), 0, g["r"] + 0.06)),
                          axle + Vector((s * (g["w"] / 2 + 0.02), 0, 0)), 0.015, n=8)
-            cylinder(bm, axle + Vector((-g["w"] / 2 - 0.03, 0, g["r"] + 0.06)),
+            cylinder(bp, axle + Vector((-g["w"] / 2 - 0.03, 0, g["r"] + 0.06)),
                      axle + Vector((g["w"] / 2 + 0.03, 0, g["r"] + 0.06)), 0.02, n=8)
         else:
             s = 1 if g["x"] > 0 else -1     # wheel outboard of the leg
-            cylinder(bm, top, axle + Vector((-s * 0.0, 0, 0.0)), g["strut_r"])
-            cylinder(bm, axle, axle + Vector((s * (g["w"] / 2 + 0.03), 0, 0)), 0.02, n=8)
+            cylinder(bm, top, axle + Vector((0, 0, 0.10)), g["strut_r"])
+            cylinder(bp, axle, axle + Vector((0, 0, 0.10 + stroke + 0.06)), 0.028, n=12)
+            cylinder(bp, axle, axle + Vector((s * (g["w"] / 2 + 0.03), 0, 0)), 0.02, n=8)
         objs.append(make_object(f"gear_strut_{name}", bm, [m_metal], smooth=False))
+        objs.append(make_object(f"gear_piston_{name}", bp, [m_metal], smooth=False))
         bm = bmesh.new()
         off = 0.0 if name == "nose" else (g["w"] / 2 + 0.03) * (1 if g["x"] > 0 else -1)
         wheel(bm, axle + Vector((off, 0, 0)), g["r"], g["w"])
@@ -636,6 +650,21 @@ def animate(e, path, keys, axis):
         e.keyframe_insert("rotation_axis_angle", frame=f)
         d.value = v
         e.keyframe_insert(f"xplane.datarefs[{idx}].value", frame=f)
+
+
+def animate_trans(e, path, keys):
+    """keys: [(dataref value, offset)], translation relative to the empty's rest location (parent axes)."""
+    d = e.xplane.datarefs.add()
+    d.path = path
+    d.anim_type = "transform"
+    idx = len(e.xplane.datarefs) - 1
+    base = e.location.copy()
+    for f, (v, off) in enumerate(keys, start=1):
+        e.location = base + Vector(off)
+        e.keyframe_insert("location", frame=f)
+        d.value = v
+        e.keyframe_insert(f"xplane.datarefs[{idx}].value", frame=f)
+    e.location = base
 
 
 def hinge(sec_a, sec_b, u, v=0.0, side=1):
@@ -697,7 +726,15 @@ def rig(objs):
         leg = empty(f"anim_gear_{name}", top)
         animate(leg, f"sim/flightmodel2/gear/deploy_ratio[{gi}]", [(0, ret_ang), (1, 0)], ret_axis)
         attach(objs[f"gear_strut_{name}"], leg)
-        spin = empty(f"anim_wheel_{name}", axle, parent=leg)
+        # oleo: extends to X-Plane's leg length as the gear comes down (stowed short, so the wheel fits its
+        # bay), then the sim's strut deflection pushes it back up - the tyre stays on the runway
+        ext = empty(f"anim_oleo_ext_{name}", axle, parent=leg)
+        animate_trans(ext, f"sim/flightmodel2/gear/deploy_ratio[{gi}]", [(0, (0, 0, 0)), (1, (0, 0, -oleo_stroke(g)))])
+        comp = empty(f"anim_oleo_{name}", axle, parent=ext)
+        animate_trans(comp, f"sim/flightmodel2/gear/tire_vertical_deflection_mtr[{gi}]",
+                      [(0, (0, 0, 0)), (1, (0, 0, 1))])
+        attach(objs[f"gear_piston_{name}"], comp)
+        spin = empty(f"anim_wheel_{name}", axle, parent=comp)
         animate(spin, f"sim/flightmodel2/gear/tire_rotation_angle_deg[{gi}]", [(0, 0), (360, 360)], (-1, 0, 0))
         attach(objs[f"gear_wheel_{name}"], spin)
 

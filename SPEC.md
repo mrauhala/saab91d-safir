@@ -46,6 +46,7 @@ Sources (in `reference/`):
 | Gear | retractable tricycle; wheelbase 1580*, track 1780* | ✔ |
 | Nose wheel | 380×150 tyre, arm 1425 | ✔ |
 | Main wheels | 600×6 (or 700×6), arm 2935 | ✔ |
+| Gear legs (X-Plane) | `_leg_len` = attach point to axle, fully extended: nose 0.68, mains 0.54 m; the 3D oleos extend to that and follow `tire_vertical_deflection_mtr`, so the tyres stay on the ground at any load | |
 | Static attitude | ≈ 6° nose-up on the ground (wing ≈ 10° AoA on ground) | ≈ |
 | Empty weight | 720–780 kg (v1: 750 kg) | ✔ |
 | MTOW | 1205 kg normal, 1110 kg aerobatic | ✔ |

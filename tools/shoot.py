@@ -2,7 +2,8 @@
 import glob, os, sys, time, shutil, subprocess
 from xpapi import XP
 SHOTS = "/Users/mrauhala/X-Plane 12/Output/screenshots"
-OUT = "/private/tmp/claude-501/-Users-mrauhala-X-Plane-12/e16a4644-f6c8-46d5-896b-4133158ba635/scratchpad"
+OUT = os.environ.get("SHOOT_OUT", os.path.join(os.path.dirname(SHOTS), "safir_shots"))   # resized copies
+os.makedirs(OUT, exist_ok=True)
 xp = XP()
 label = sys.argv[1]
 for c in sys.argv[2:]:

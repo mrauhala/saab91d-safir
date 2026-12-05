@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import bmesh
@@ -24,15 +25,33 @@ import cockpit_spec as S             # noqa: E402
 ARGS = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 COLL = "Cockpit"          # visible interior -> objects/safir_interior.obj (inside + outside views)
 HITS = "CockpitHits"      # invisible click boxes -> "Saab 91D Safir_cockpit.obj" (the 3D cockpit object)
+CABIN = "Cabin"           # static flat-coloured surfaces, own UV layout + painted texture -> objects/safir_cabin.obj
+# palette colours that get the painted cabin texture (the rest - gauges, needles, lamps, plates - keep the atlas)
+CABIN_COLOURS = ["panel_grey", "panel_dark", "glareshield", "wall", "floor", "seat", "belt", "metal", "tube",
+                 "roof", "frame", "console", "black", "bezel", "placard", "backboard", "lower_panel", "cover"]
 PY = -S.PANEL_STA / 1000.0
 EYE = Vector((-0.30, -2.430, 0.40))   # pilot eye (also written to the .acf)
 INSIDE = Vector((0.0, -2.6, 0.05))    # reference point inside the cabin
 STICK_STA, FLOOR_Z = 2000.0, -0.52
 
 
+DOFF = 0.0          # depth of the current instrument plane (see depth())
+
+
 def P(x, z, d=0.0):
-    """Panel coordinates -> world. d = metres in front of the panel (towards the pilot)."""
-    return Vector((x, PY - d, z))
+    """Panel coordinates -> world. d = metres in front of the panel (towards the pilot), plus DOFF."""
+    return Vector((x, PY - d - DOFF, z))
+
+
+@contextmanager
+def depth(d):
+    """Build on an instrument plane d metres in front of PANEL_STA (the panel sections sit at different depths)."""
+    global DOFF
+    old, DOFF = DOFF, d
+    try:
+        yield
+    finally:
+        DOFF = old
 
 
 # =========================================================================== uv / mesh helpers
@@ -57,7 +76,7 @@ class Mesh:
         self.bm = bmesh.new()
         self.uv = self.bm.loops.layers.uv.new("UVMap")
 
-    def face(self, pts, uvs, toward=None, away=None, mat=0):
+    def face(self, pts, uvs, toward=None, away=None, mat=0, smooth=False):
         pts, uvs = list(pts), list(uvs)
         if toward is not None or away is not None:
             c = sum(pts, Vector()) / len(pts)
@@ -68,6 +87,7 @@ class Mesh:
                 uvs.reverse()
         f = self.bm.faces.new([self.bm.verts.new(p) for p in pts])
         f.material_index = mat
+        f.smooth = smooth
         for loop, uv in zip(f.loops, uvs):
             loop[self.uv].uv = uv
         return f
@@ -177,39 +197,133 @@ def rect(m: Mesh, x0, z0, x1, z1, d, uv=None, colour=None, mat=0):
         m.face(pts, [(u0, v0), (u1, v0), (u1, v1), (u0, v1)], toward=EYE, mat=mat)
 
 
-def rounded(x0, z0, x1, z1, r_top, r_bot=0.01, n=8):
+def rounded4(x0, z0, x1, z1, radii, n=10):
+    """CCW outline (x, z) of a rectangle with per-corner radii (bottom-right, top-right, top-left, bottom-left)."""
+    rbr, rtr, rtl, rbl = radii
     pts = []
-    for cx, cz, r, a0 in ((x1 - r_bot, z0 + r_bot, r_bot, -90), (x1 - r_top, z1 - r_top, r_top, 0),
-                          (x0 + r_top, z1 - r_top, r_top, 90), (x0 + r_bot, z0 + r_bot, r_bot, 180)):
-        for i in range(n + 1):
-            a = math.radians(a0 + 90 * i / n)
+    for cx, cz, r, a0 in ((x1 - rbr, z0 + rbr, rbr, -90), (x1 - rtr, z1 - rtr, rtr, 0),
+                          (x0 + rtl, z1 - rtl, rtl, 90), (x0 + rbl, z0 + rbl, rbl, 180)):
+        k = max(2, int(round(n * r / 0.05)) + 2)
+        for i in range(k + 1):
+            a = math.radians(a0 + 90 * i / k)
             pts.append((cx + r * math.cos(a), cz + r * math.sin(a)))
     return pts
 
 
-def panel_with_holes(m: Mesh, x0, z0, x1, z1, r_top, r_bot, holes, colour, d=0.0):
-    """Rounded-rectangle panel with round openings, triangulated as one watertight surface
-    (no T-junctions -> no hairline cracks)."""
-    tmp = bmesh.new()
+def circle(x, z, r, n=48):
+    return [(x + r * math.cos(2 * math.pi * i / n), z + r * math.sin(2 * math.pi * i / n)) for i in range(n)]
 
-    def loop(pts):
-        vs = [tmp.verts.new((px, 0.0, pz)) for px, pz in pts]
+
+def stadium(x, z, hw, hh, n=12):
+    """CCW oval with straight top / bottom (the twin fuel gauges' bezel)."""
+    pts = [(x + hw - hh + hh * math.cos(math.radians(a)), z + hh * math.sin(math.radians(a)))
+           for a in [-90 + 180 * i / n for i in range(n + 1)]]
+    return pts + [(x - hw + hh + hh * math.cos(math.radians(a)), z + hh * math.sin(math.radians(a)))
+                  for a in [90 + 180 * i / n for i in range(n + 1)]]
+
+
+def offset_loop(pts, dist):
+    """Offset a CCW loop inwards by dist (negative: outwards), mitred corners."""
+    out, n = [], len(pts)
+    for i in range(n):
+        (ax, az), (bx, bz), (cx, cz) = pts[i - 1], pts[i], pts[(i + 1) % n]
+        l0, l1 = math.hypot(bx - ax, bz - az), math.hypot(cx - bx, cz - bz)
+        n0 = (-(bz - az) / l0, (bx - ax) / l0)
+        n1 = (-(cz - bz) / l1, (cx - bx) / l1)
+        mx, mz = n0[0] + n1[0], n0[1] + n1[1]
+        lm = math.hypot(mx, mz)
+        mx, mz = mx / lm, mz / lm
+        k = dist / max(0.35, mx * n0[0] + mz * n0[1])
+        out.append((bx + mx * k, bz + mz * k))
+    return out
+
+
+def inside(x, z, loop):
+    c = False
+    for (ax, az), (bx, bz) in zip(loop, loop[1:] + loop[:1]):
+        if (az > z) != (bz > z) and x < ax + (bx - ax) * (z - az) / (bz - az):
+            c = not c
+    return c
+
+
+def fill_with_holes(outer, holes):
+    """Triangles [(x, z) x 3] covering outer minus the holes, sharing the loops' vertices (no T-junctions)."""
+    tmp = bmesh.new()
+    for loop in [outer] + list(holes):
+        vs = [tmp.verts.new((px, 0.0, pz)) for px, pz in loop]
         for a, b in zip(vs, vs[1:] + vs[:1]):
             tmp.edges.new((a, b))
-
-    loop(rounded(x0, z0, x1, z1, r_top, r_bot, n=10))
-    for hx, hz, hr in holes:
-        loop([(hx + hr * math.cos(2 * math.pi * i / 48), hz + hr * math.sin(2 * math.pi * i / 48))
-              for i in range(48)])
     bmesh.ops.triangle_fill(tmp, use_beauty=True, use_dissolve=False, edges=tmp.edges[:])
+    tris = []
     for f in tmp.faces:
-        pts = [P(v.co.x, v.co.z, d) for v in f.verts]
-        c = sum(((v.co.x, v.co.z) for v in f.verts), ())
-        cx, cz = sum(c[0::2]) / len(f.verts), sum(c[1::2]) / len(f.verts)
-        if any((cx - hx) ** 2 + (cz - hz) ** 2 < hr * hr for hx, hz, hr in holes):
-            continue                                              # triangle inside an opening
-        m.flat(pts, colour, toward=EYE)
+        pts = [(v.co.x, v.co.z) for v in f.verts]
+        cx, cz = sum(q[0] for q in pts) / len(pts), sum(q[1] for q in pts) / len(pts)
+        if inside(cx, cz, outer) and not any(inside(cx, cz, h) for h in holes):
+            tris.append(pts)
     tmp.free()
+    return tris
+
+
+def flat_loop(m: Mesh, loop, d, colour, toward=None):
+    """A flat (possibly concave) polygon in a panel plane, triangulated."""
+    for tri in fill_with_holes(loop, []):
+        m.flat([P(x, z, d) for x, z in tri], colour, toward=toward or P(tri[0][0], tri[0][1], d + 1.0))
+
+
+def rounded_band(m: Mesh, rows, colour, away):
+    """Quads between successive closed loops of world points (smooth-shaded)."""
+    for a, b in zip(rows, rows[1:]):
+        n = len(a)
+        for i in range(n):
+            m.flat([a[i], a[(i + 1) % n], b[(i + 1) % n], b[i]], colour, away=away, smooth=True)
+
+
+def raised_panel(m: Mesh, spec, holes=(), bosses=()):
+    """A panel section standing proud of what is behind it (photo SF-8): flat face at spec d with a rounded front
+    edge, side walls back to spec back. holes = [(loop, d_bottom, bottom colour or None, lip radius)]: openings
+    with a rounded lip (instruments sit at their bottom); bosses = [(x, z, r)]: soft domes on the face."""
+    x0, z0, x1, z1 = spec["box"]
+    df, db, re, col = spec["d"], spec["back"], spec["edge"], spec["colour"]
+    out = rounded4(x0, z0, x1, z1, spec["radii"])
+    centre = P((x0 + x1) / 2, (z0 + z1) / 2, (df + db) / 2)
+    nb = 4 if re >= 0.006 else 2
+    rows = [[P(x, z, df - re * (1 - math.cos(t))) for x, z in offset_loop(out, re * (1 - math.sin(t)))]
+            for t in (math.pi / 2 * k / nb for k in range(nb + 1))]
+    rows.append([P(x, z, db) for x, z in out])
+    rounded_band(m, rows, col, centre)
+    openings = []
+    for loop, dbot, bcol, lip in holes:
+        hx, hz = sum(q[0] for q in loop) / len(loop), sum(q[1] for q in loop) / len(loop)
+        hr = [[P(x, z, df - lip * (1 - math.cos(t))) for x, z in offset_loop(loop, -lip * (1 - math.sin(t)))]
+              for t in (math.pi / 4 * k for k in range(3))]
+        hr.append([P(x, z, dbot) for x, z in loop])
+        axis = P(hx, hz, (df + dbot) / 2)
+        for a, b in zip(hr, hr[1:]):
+            n = len(a)
+            for i in range(n):
+                m.flat([a[i], a[(i + 1) % n], b[(i + 1) % n], b[i]], col, toward=axis, smooth=True)
+        if bcol:
+            flat_loop(m, loop, dbot, bcol)
+        openings.append(offset_loop(loop, -lip))
+    domes = []
+    for bx, bz, br in bosses:
+        base = circle(bx, bz, br, 24)
+        domes.append(base)
+        hb, nr = 0.32 * br, 4
+        rings = [[P(x, z, df + hb * (1 - math.cos(math.pi * k / nr)) / 2)
+                  for x, z in circle(bx, bz, br * (1 - k / nr), 24)] for k in range(nr)]
+        rounded_band(m, rings, col, P(bx, bz, df - br))
+        top, apex = rings[-1], P(bx, bz, df + hb)
+        for i in range(24):
+            m.flat([top[i], top[(i + 1) % 24], apex], col, away=P(bx, bz, df - br), smooth=True)
+    face = offset_loop(out, re)
+    for tri in fill_with_holes(face, openings + domes):
+        m.flat([P(x, z, df) for x, z in tri], col, toward=P(tri[0][0], tri[0][1], df + 1.0))
+
+
+def wall_x(sta, z):
+    """Half-width (m) available at station sta (mm), height z, inside the cabin lining."""
+    return inner_x(sta, z) - 0.002
 
 
 def sector(m: Mesh, x, z, r0, r1, a0, a1, d, cell, n=24, scale=0.49):
@@ -300,7 +414,7 @@ def shell(m_op):
     m.flat([Vector((-0.50, y0, FLOOR_Z)), Vector((0.50, y0, FLOOR_Z)), Vector((0.50, y1, FLOOR_Z)),
             Vector((-0.50, y1, FLOOR_Z))], "floor", toward=INSIDE)
     # sloping toe board under the panel
-    m.flat([Vector((-0.52, PY, -0.27)), Vector((0.52, PY, -0.27)), Vector((0.50, y0, FLOOR_Z)),
+    m.flat([P(-0.52, -0.27, S.D_LOWER), P(0.52, -0.27, S.D_LOWER), Vector((0.50, y0, FLOOR_Z)),
             Vector((-0.50, y0, FLOOR_Z))], "floor", toward=INSIDE)
     wheel_wells(m)
     return m.finish([m_op])
@@ -372,38 +486,161 @@ def nose_housing(m, hw=0.13, rad=0.05, s0=1728.0, s1=2200.0):
 
 
 # =========================================================================== panel + instruments
+def walled_outline(sta, z_bot, top, n=24):
+    """CCW outline spanning the cabin at station sta (mm): bottom edge z_bot, top edge z = top(x), sides on the lining."""
+    X = 0.5
+    for _ in range(30):
+        X = wall_x(sta, top(X))
+    ztop = top(X)
+    right = [(wall_x(sta, z_bot + (ztop - z_bot) * i / n), z_bot + (ztop - z_bot) * i / n) for i in range(n)]
+    upper = [(X - 2 * X * i / (2 * n), top(X - 2 * X * i / (2 * n))) for i in range(2 * n + 1)]
+    left = [(-x, z) for x, z in reversed(right)]
+    return right + upper + left, X
+
+
+def backboard(m: Mesh):
+    """Black backboard the panel sections are mounted on, the rolled lip of the coaming along its top and the
+    glare shield running forward to the windshield base."""
+    sta = S.PANEL_STA + 1000 * S.D_BACK                 # d < 0 is forward of the panel plane
+    loop, X = walled_outline(sta, -0.27, S.backboard_top)
+    flat_loop(m, loop, S.D_BACK, "backboard")
+    rl, na = 0.013, 6
+    xs = [-X + 2 * X * i / 40 for i in range(41)]
+    prof = [math.radians(-90 + 180 * k / na) for k in range(na + 1)]
+    grid = [[P(x, S.backboard_top(x) - rl + rl * math.sin(a), S.D_BACK + rl * math.cos(a)) for a in prof] for x in xs]
+    for i in range(len(xs) - 1):
+        xm = (xs[i] + xs[i + 1]) / 2
+        ax = P(xm, S.backboard_top(xm) - rl, S.D_BACK - 0.01)
+        for k in range(na):
+            m.flat([grid[i][k], grid[i + 1][k], grid[i + 1][k + 1], grid[i][k + 1]], "glareshield", away=ax, smooth=True)
+    y_ws = EX.Y(1530)
+    XF = 0.5                                                 # forward edge: inside the skin at the windshield base
+    for _ in range(30):
+        XF = inner_x(1530, 0.33 - 0.25 * XF * XF) - 0.004
+    for xa, xb in zip(xs, xs[1:]):
+        fa, fb = xa * XF / X, xb * XF / X
+        m.flat([P(xa, S.backboard_top(xa), S.D_BACK), P(xb, S.backboard_top(xb), S.D_BACK),
+                Vector((fb, y_ws, 0.33 - 0.25 * fb * fb)), Vector((fa, y_ws, 0.33 - 0.25 * fa * fa))], "glareshield",
+               toward=Vector((0, PY - 0.5, 0.8)))
+    # light-grey lower panel sheet, its top edge hidden behind the flight panels / switch box
+    sta_l = S.PANEL_STA + 1000 * S.D_LOWER
+    zt = -0.004
+    loop, XL = walled_outline(sta_l, -0.27, lambda x: zt)
+    flat_loop(m, loop, S.D_LOWER, "lower_panel")
+    m.flat([P(-XL, zt, S.D_LOWER), P(XL, zt, S.D_LOWER), P(XL, zt, S.D_BACK), P(-XL, zt, S.D_BACK)], "lower_panel",
+           toward=P(0, 1.0, 0))
+
+
+def mag_compass(m: Mesh):
+    """Magnetic compass on the coaming: black housing, window in its aft face, a drum card behind it turned by the
+    magnetic heading (rotating +H about the vertical keeps it fixed in space; the card is lettered for that)."""
+    mc = S.MAG_COMPASS
+    x, z, r, h = mc["x"], mc["z"], mc["r"], mc["h"]
+    da, df = mc["box_d"][1], mc["box_d"][0]               # aft face, front face (panel depths)
+    z0, z1 = mc["box_z"]
+    hw = mc["box_hw"]
+    wx, wz = mc["window"]
+    outer = [(x - hw, z0), (x + hw, z0), (x + hw, z1), (x - hw, z1)]
+    win = [(x - wx, z - wz), (x + wx, z - wz), (x + wx, z + wz), (x - wx, z + wz)]
+    for tri in fill_with_holes(outer, [win]):
+        m.flat([P(px, pz, da) for px, pz in tri], "black", toward=P(x, z, da + 1))
+    centre = P(x, (z0 + z1) / 2, (da + df) / 2)
+    for q in ([(x - hw, z1, da), (x + hw, z1, da), (x + hw, z1, df), (x - hw, z1, df)],          # top
+              [(x - hw, z0, da), (x - hw, z1, da), (x - hw, z1, df), (x - hw, z0, df)],          # sides
+              [(x + hw, z0, da), (x + hw, z1, da), (x + hw, z1, df), (x + hw, z0, df)],
+              [(x - hw, z0, df), (x + hw, z0, df), (x + hw, z1, df), (x - hw, z1, df)]):         # front
+        m.flat([P(*v) for v in q], "black", away=centre)
+    for (ax, az), (bx, bz) in zip(win, win[1:] + win[:1]):                                     # window reveal
+        m.flat([P(ax, az, da), P(bx, bz, da), P(bx, bz, da - 0.005), P(ax, az, da - 0.005)], "black",
+               toward=P(x, z, da - 0.0025))
+    m.flat([P(x - hw + 0.002, z0 + 0.002, df + 0.002), P(x + hw - 0.002, z0 + 0.002, df + 0.002),
+            P(x + hw - 0.002, z1 - 0.002, df + 0.002), P(x - hw + 0.002, z1 - 0.002, df + 0.002)], "black",
+           toward=P(x, z, da))                                                                  # dark inside
+    segment(m, x, z, (0, -wz), (0, wz), 0.0012, da - 0.0055, "lubber")
+    # drum card (cockpit atlas), rotating about the vertical axis
+    u0, v0, u1, v1 = S.cell_uv(mc["cell"])
+    vh = (v1 - v0) * h / (2 * math.pi * r)
+    dm = Mesh("mag_compass_card")
+    n = 48
+    cy = PY - mc["d"]
+    for k in range(n):
+        t0, t1 = 2 * math.pi * k / n, 2 * math.pi * (k + 1) / n
+        pa = [Vector((x - r * math.sin(t), cy - r * math.cos(t), zz)) for t, zz in
+              ((t0, z - h / 2), (t1, z - h / 2), (t1, z + h / 2), (t0, z + h / 2))]
+        ua, ub = u0 + (u1 - u0) * (1 - k / n), u0 + (u1 - u0) * (1 - (k + 1) / n)
+        dm.face(pa, [(ua, v1 - vh), (ub, v1 - vh), (ub, v1), (ua, v1)], away=Vector((x, cy, z)))
+    card = dm.finish([MATS["op"]])
+    e = empty("anim_mag_compass", Vector((x, cy, z)))
+    EX.animate(e, "sim/cockpit2/gauges/indicators/compass_heading_deg_mag", [(0, 0), (360, 360)], (0, 0, 1))
+    EX.attach(card, e)
+
+
+def panel_holes(name):
+    """Openings in a raised panel: one per instrument inside its box (+ the fuel gauges' oval, knob recesses)."""
+    spec = S.PANELS[name]
+    holes = []
+    for g in S.GAUGES:
+        if g.get("bezel", True) and S.panel_of(*g["pos"]) == name:
+            gd = g.get("d", 0.0)
+            holes.append((circle(*g["pos"], S.hole_radius(g)), gd + 0.0045, None, 0.003))
+    if name == "engine":
+        fo = S.FUEL_OVAL
+        holes.append((stadium(*fo["pos"], fo["hw"] - 0.001, fo["hh"] - 0.001), S.D_ENGINE + 0.0025, None, 0.003))
+    for x, z, r in spec.get("recesses", ()):
+        holes.append((circle(x, z, r, 24), spec["d"] - 0.009, "black", 0.002))
+    return holes
+
+
 def panel(m_op, m_cut):
     m = Mesh("panel")
-    rect(m, -0.585, -0.27, 0.585, 0.285, -0.012, colour="panel_dark")            # backboard
-    m.flat([P(-0.585, -0.27, -0.013), P(0.585, -0.27, -0.013), P(0.585, 0.285, -0.013),
-            P(-0.585, 0.285, -0.013)], "panel_dark", away=EYE)                     # its back side
-    rect(m, -0.58, -0.27, 0.58, -0.035, -0.004, colour="metal")                  # lower panel
-    for xc in (-0.355, 0.355):                                                    # flight panels
-        holes = [(g["pos"][0], g["pos"][1], 1.03 * g["r"]) for g in S.GAUGES
-                 if g["type"] == "ai" and abs(g["pos"][0] - xc) < 0.2]
-        panel_with_holes(m, xc - 0.205, -0.075, xc + 0.205, 0.262, 0.075, 0.012, holes, "panel_grey")
-    pts = [P(x, z, 0.0) for x, z in rounded(-0.165, 0.0, 0.165, 0.262, 0.02, 0.02)]   # engine panel
-    m.flat(pts, "panel_grey", toward=EYE)
-    # glare shield: panel top -> windshield base
-    xs = [-0.56 + 1.12 * i / 14 for i in range(15)]
-    for xa, xb in zip(xs, xs[1:]):
-        za, zb = 0.33 - 0.25 * xa * xa, 0.33 - 0.25 * xb * xb
-        m.flat([Vector((xa, PY + 0.004, 0.285)), Vector((xb, PY + 0.004, 0.285)),
-                Vector((xb, EX.Y(1530), zb)), Vector((xa, EX.Y(1530), za))], "glareshield",
-               toward=Vector((0, PY - 0.5, 0.8)))
-    for pid, cell, (x, z), (w, h) in S.PLATES:
+    backboard(m)
+    for name, spec in S.PANELS.items():
+        raised_panel(m, spec, panel_holes(name), spec.get("bosses", ()))
+    for pid, cell, (x, z), (w, h), d in S.PLATES:
         u0, v0, u1, v1 = S.cell_uv(cell)
         cut = pid in S.CUTOUT_PLATES
-        rect(m, x - w / 2, z - h / 2, x + w / 2, z + h / 2, 0.0012 if cut else 0.0022,
-             uv=(u0, v1 - (v1 - v0) * h / w, u1, v1), mat=1 if cut else 0)
+        rect(m, x - w / 2, z - h / 2, x + w / 2, z + h / 2, d, uv=(u0, v1 - (v1 - v0) * h / w, u1, v1),
+             mat=1 if cut else 0)
+    # ADF box: black radio face standing out of the radio sub-panel (its plate texture sits on it)
+    ax, az = next(c for pid, _, c, _, _ in S.PLATES if pid == "adf_box")
+    aw, ah = next(wh for pid, _, _, wh, _ in S.PLATES if pid == "adf_box")
+    m.box(P(ax, az, (S.PANELS["radio"]["d"] + 0.001) / 2), (aw + 0.006, -S.PANELS["radio"]["d"] + 0.001, ah + 0.006),
+          "black")
     # oval bezel shared by the twin fuel gauges (BENS. / LITR. text plates sit on it)
-    fx, fz, hw, hh = 0.0, 0.185, 0.056, 0.028
-    st = [(fx + hw - hh + hh * math.cos(math.radians(a)), fz + hh * math.sin(math.radians(a))) for a in range(-90, 91, 10)]
-    st += [(fx - hw + hh + hh * math.cos(math.radians(a)), fz + hh * math.sin(math.radians(a))) for a in range(90, 271, 10)]
-    m.flat([P(px, pz, 0.0012) for px, pz in st], "bezel", toward=EYE)
-    # warning lamps
-    for x, z, col in ((-0.16, 0.235, "lamp_green"), (0.0, 0.132, "lamp_red"), (0.0, 0.232, "lamp_amber")):
-        m.sphere(P(x, z, 0.006), 0.007, col, n=8)
+    fo = S.FUEL_OVAL
+    with depth(S.D_ENGINE):
+        flat_loop(m, stadium(*fo["pos"], fo["hw"], fo["hh"]), 0.0012, "bezel")
+    # engine panel: LENTOVALOT selector (chrome ring, black knob), PA-PAINE PIENI warning lamp
+    with depth(S.D_ENGINE + S.FACE):
+        ring(m, 0.0, 0.251, 0.0075, 0.011, 0.002, "tube", n=20)
+        m.tube([P(0.0, 0.251, 0.0), P(0.0, 0.251, 0.009)], 0.0072, "black", n=14)
+        m.flat(disc_pts(0.0, 0.251, 0.0072, 0.009, n=14), "black", toward=P(0.0, 0.251, 1.0))
+        ring(m, -0.004, 0.170, 0.0045, 0.0065, 0.002, "tube", n=16)
+        m.sphere(P(-0.004, 0.170, 0.003), 0.0045, "lamp_red", n=8)
+    # landing gear lamp unit ("LASKUTELINE LUKITTU ALAS") on the backboard between the left flight / engine panels
+    gx = -0.146
+    m.box(P(gx, 0.278, (S.D_BACK + 0.002) / 2), (0.019, 0.002 - S.D_BACK, 0.054), "black")
+    for z in (0.264, 0.292):
+        ring(m, gx, z, 0.0042, 0.0072, 0.0025, "tube", n=16)
+        m.sphere(P(gx, z, 0.0030), 0.0042, "lamp_green", n=8)
+    mag_compass(m)
+    # big chrome dome screws (photo SF-8) are modelled; the small ones are painted (tools/paint_cabin.py)
+    for x, z, d, rad, kind in S.SCREWS:
+        if kind != "chrome":
+            continue
+        rings = [[P(px, pz, d + 0.45 * rad * math.sin(a)) for px, pz in circle(x, z, rad * math.cos(a), 12)]
+                 for a in (0.0, 0.6, 1.1)]
+        rounded_band(m, rings, "tube", P(x, z, d - rad))
+        top = P(x, z, d + 0.45 * rad)
+        for i in range(12):
+            m.flat([rings[-1][i], rings[-1][(i + 1) % 12], top], "tube", away=P(x, z, d - rad), smooth=True)
+    # instrument knobs on the flight panels: altimeter setting (below), gyrosyn set (below left)
+    for side in ("L", "R"):
+        for gid, dx, dz in (("alt", 0.0, -1.30), ("dg", -1.0, -0.95)):
+            g = next(q for q in S.GAUGES if q["id"] == f"{gid}_{side}")
+            kx, kz = g["pos"][0] + dx * g["r"], g["pos"][1] + dz * g["r"]
+            m.tube([P(kx, kz, S.FACE), P(kx, kz, S.FACE + 0.011)], 0.0055, "black", n=12)
+            m.flat(disc_pts(kx, kz, 0.0055, S.FACE + 0.011, n=12), "black", toward=P(kx, kz, 1.0))
     obj = m.finish([m_op, m_cut])
     gauges(m_op, m_cut)
     controls()
@@ -484,70 +721,74 @@ def aircraft_symbol(m: Mesh, x, z, r, d, colour="needle_white", k=1.0, dz=0.0):
 
 def gauges(m_op, m_cut):
     for g in S.GAUGES:
-        x, z = g["pos"]
-        r = g["r"]
-        m = Mesh(f"g_{g['id']}")
-        t = g["type"]
-        if t == "ai":
-            # moving horizon card behind a fixed mask with a round window
+        with depth(g.get("d", 0.0)):          # engine panel / radio compass instruments sit further back
+            gauge(g, m_op, m_cut)
+
+
+def gauge(g, m_op, m_cut):
+    x, z = g["pos"]
+    r = g["r"]
+    m = Mesh(f"g_{g['id']}")
+    t = g["type"]
+    if t == "ai":
+        # moving horizon card behind a fixed mask with a round window
+        card = Mesh(f"g_{g['id']}_card")
+        disc(card, x, z, 1.4 * r, -0.005, g["card_cell"], scale=0.5)
+        card_obj = card.finish([m_op])
+        roll = empty(f"anim_{g['id']}_roll", P(x, z, -0.005))
+        EX.animate(roll, g["roll"], [(-180, 180), (180, -180)], (0, 1, 0))
+        pitch = empty(f"anim_{g['id']}_pitch", P(x, z, -0.005), parent=roll)
+        animate_trans(pitch, g["pitch"], S.clamp([(-25, (0, 0, 0.40 * r)), (25, (0, 0, -0.40 * r))]))
+        EX.attach(card_obj, pitch)
+        ring(m, x, z, 0.97 * r, 1.10 * r, 0.004, "bezel")
+        for a in (-60, -30, -20, -10, 0, 10, 20, 30, 60):
+            ang = math.radians(a)
+            r0 = 0.78 if a == 0 else 0.84
+            segment(m, x, z, (r0 * r * math.sin(ang), r0 * r * math.cos(ang)),
+                    (0.95 * r * math.sin(ang), 0.95 * r * math.cos(ang)), 0.05 * r, 0.003, "needle_white")
+        wing = [(-0.55, 0.0), (-0.18, 0.0), (-0.08, -0.10), (0.0, 0.0), (0.08, -0.10), (0.18, 0.0), (0.55, 0.0)]
+        for (ax_, az_), (bx_, bz_) in zip(wing, wing[1:]):
+            segment(m, x, z, (ax_ * r, az_ * r), (bx_ * r, bz_ * r), 0.07 * r, 0.005, "symbol")
+        m.sphere(P(x, z, 0.005), 0.05 * r, "symbol", n=8)
+    else:
+        if g.get("bezel", True):
+            ring(m, x, z, 0.985 * r, 1.10 * r, 0.004, "bezel")
+        if t in ("dg", "rmi"):
             card = Mesh(f"g_{g['id']}_card")
-            disc(card, x, z, 1.4 * r, -0.005, g["card_cell"], scale=0.5)
+            disc(card, x, z, r, 0.002, g["card_cell"])
             card_obj = card.finish([m_op])
-            roll = empty(f"anim_{g['id']}_roll", P(x, z, -0.005))
-            EX.animate(roll, g["roll"], [(-180, 180), (180, -180)], (0, 1, 0))
-            pitch = empty(f"anim_{g['id']}_pitch", P(x, z, -0.005), parent=roll)
-            animate_trans(pitch, g["pitch"], S.clamp([(-25, (0, 0, 0.40 * r)), (25, (0, 0, -0.40 * r))]))
-            EX.attach(card_obj, pitch)
-            ring(m, x, z, 0.97 * r, 1.10 * r, 0.004, "bezel")
-            ring(m, x, z, 0.99 * r, 1.9 * r, -0.002, "panel_grey")   # backing: hides the card behind panel seams
-            for a in (-60, -30, -20, -10, 0, 10, 20, 30, 60):
-                ang = math.radians(a)
-                r0 = 0.78 if a == 0 else 0.84
-                segment(m, x, z, (r0 * r * math.sin(ang), r0 * r * math.cos(ang)),
-                        (0.95 * r * math.sin(ang), 0.95 * r * math.cos(ang)), 0.05 * r, 0.003, "needle_white")
-            wing = [(-0.55, 0.0), (-0.18, 0.0), (-0.08, -0.10), (0.0, 0.0), (0.08, -0.10), (0.18, 0.0), (0.55, 0.0)]
-            for (ax_, az_), (bx_, bz_) in zip(wing, wing[1:]):
-                segment(m, x, z, (ax_ * r, az_ * r), (bx_ * r, bz_ * r), 0.07 * r, 0.005, "symbol")
-            m.sphere(P(x, z, 0.005), 0.05 * r, "symbol", n=8)
-        else:
-            if g.get("bezel", True):
-                ring(m, x, z, 0.985 * r, 1.10 * r, 0.004, "bezel")
-            if t in ("dg", "rmi"):
-                card = Mesh(f"g_{g['id']}_card")
-                disc(card, x, z, r, 0.002, g["card_cell"])
-                card_obj = card.finish([m_op])
-                e = empty(f"anim_{g['id']}_card", P(x, z, 0.002))
-                EX.attach(card_obj, e)
-                EX.animate(e, g["card"][0], g["card"][1], (0, 1, 0))
-                if t == "dg":                                         # Gyrosyn: fixed masks + bottom index
-                    global RG
-                    RG = r
-                    sector(m, x, z, 0.0, 0.61 * r, -122, 122, 0.003, 25)
-                    sector(m, x, z, 0.61 * r, 0.99 * r, 122, 238, 0.003, 25, n=12)
-                    segment(m, x, z, (0, -0.74 * r), (0, -0.60 * r), 0.05 * r, 0.0035, "lubber")
-                    segment(m, x, z, (-0.06 * r, -0.70 * r), (0.06 * r, -0.70 * r), 0.035 * r, 0.0035, "lubber")
-                    aircraft_symbol(m, x, z, r, 0.0036, k=1.05, dz=0.14)   # sits high: tail clears inner arc
-                else:
-                    aircraft_symbol(m, x, z, r, 0.0036)
-                segment(m, x, z, (0, 0.90 * r), (0, 1.0 * r), 0.06 * r, 0.0036, "lubber")
+            e = empty(f"anim_{g['id']}_card", P(x, z, 0.002))
+            EX.attach(card_obj, e)
+            EX.animate(e, g["card"][0], g["card"][1], (0, 1, 0))
+            if t == "dg":                                         # Gyrosyn: fixed masks + bottom index
+                global RG
+                RG = r
+                sector(m, x, z, 0.0, 0.61 * r, -122, 122, 0.003, 25)
+                sector(m, x, z, 0.61 * r, 0.99 * r, 122, 238, 0.003, 25, n=12)
+                segment(m, x, z, (0, -0.74 * r), (0, -0.60 * r), 0.05 * r, 0.0035, "lubber")
+                segment(m, x, z, (-0.06 * r, -0.70 * r), (0.06 * r, -0.70 * r), 0.035 * r, 0.0035, "lubber")
+                aircraft_symbol(m, x, z, r, 0.0036, k=1.05, dz=0.14)   # sits high: tail clears inner arc
             else:
-                disc(m, x, z, r, 0.002, g["cell"])
-        m.finish([m_op, m_cut])
-        for i, spec in enumerate(g.get("needles", [])):
-            needle(f"n_{g['id']}_{i}", g, spec, 0.006 + 0.0015 * i, None, m_cut)
-        if t == "turn":
-            path, keys = g["ball"]
-            u0, v0, u1, v1 = S.cell_uv(S.NEEDLE_CELL)
-            us = u0 + (u1 - u0) * S.NEEDLES["ball"] / 8
-            piv = S.NEEDLE_PIVOT
-            vb0, vb1 = v1 - (v1 - v0) * (piv + 1 / 16), v1 - (v1 - v0) * (piv - 1 / 16)
-            bz, bs = z - 0.43 * r, 0.09 * r
-            bm = Mesh(f"g_{g['id']}_ball")
-            bm.flat(disc_pts(x, bz, bs, 0.005, n=20), "hub", toward=EYE)
-            ball = bm.finish([m_op])
-            e = empty(f"anim_{g['id']}_ball", P(x, bz, 0.005))
-            EX.attach(ball, e)
-            animate_trans(e, path, S.clamp([(v, (off, 0, 0)) for v, off in keys]))
+                aircraft_symbol(m, x, z, r, 0.0036)
+            segment(m, x, z, (0, 0.90 * r), (0, 1.0 * r), 0.06 * r, 0.0036, "lubber")
+        else:
+            disc(m, x, z, r, 0.002, g["cell"])
+    m.finish([m_op, m_cut])
+    for i, spec in enumerate(g.get("needles", [])):
+        needle(f"n_{g['id']}_{i}", g, spec, 0.006 + 0.0015 * i, None, m_cut)
+    if t == "turn":
+        path, keys = g["ball"]
+        u0, v0, u1, v1 = S.cell_uv(S.NEEDLE_CELL)
+        us = u0 + (u1 - u0) * S.NEEDLES["ball"] / 8
+        piv = S.NEEDLE_PIVOT
+        vb0, vb1 = v1 - (v1 - v0) * (piv + 1 / 16), v1 - (v1 - v0) * (piv - 1 / 16)
+        bz, bs = z - 0.43 * r, 0.09 * r
+        bm = Mesh(f"g_{g['id']}_ball")
+        bm.flat(disc_pts(x, bz, bs, 0.005, n=20), "hub", toward=EYE)
+        ball = bm.finish([m_op])
+        e = empty(f"anim_{g['id']}_ball", P(x, bz, 0.005))
+        EX.attach(ball, e)
+        animate_trans(e, path, S.clamp([(v, (off, 0, 0)) for v, off in keys]))
 
 
 # =========================================================================== clickable controls
@@ -591,11 +832,11 @@ def toggle_lever(name, x, z, path, tooltip, length=0.016, r=0.0026):
     EX.attach(obj, e)
 
 
-def pull_knob(name, x, z, path, tooltip, colour="white", travel=0.022):
+def pull_knob(name, x, z, path, tooltip, colour="white", travel=0.022, r=0.010):
     base = P(x, z, 0.002)
     m = Mesh(name)
-    m.tube([base, base + Vector((0, -0.022, 0))], 0.0035, "metal", n=8)
-    m.sphere(base + Vector((0, -0.028, 0)), 0.010, colour, n=10)
+    m.tube([base, base + Vector((0, -0.018 - r * 0.4, 0))], 0.0035 * r / 0.010, "metal", n=8)
+    m.sphere(base + Vector((0, -0.018 - r, 0)), r, colour, n=10)
     obj = m.finish([MATS["op"]])
     e = empty(f"anim_{name}", base)
     if path:
@@ -603,6 +844,22 @@ def pull_knob(name, x, z, path, tooltip, colour="white", travel=0.022):
         hit(f"hit_{name}", base + Vector((0, -0.030, 0)), (0.026, 0.040, 0.026), "toggle", "hand", tooltip,
             v_on=1.0, v_off=0.0, dataref1=path)
     EX.attach(obj, e)
+
+
+def cage_knob(name, x, z, gyro, command, tooltip, travel=0.012):
+    """Artificial-horizon caging knob (below right of each horizon, photo SF-8): click to cage / uncage
+    the vacuum gyro - re-erects it after aerobatics. Pulled out while caged."""
+    base = P(x, z, 0.002)
+    m = Mesh(name)
+    m.tube([base, base + Vector((0, -0.010, 0))], 0.0030, "metal", n=8)
+    m.tube([base + Vector((0, -0.010, 0)), base + Vector((0, -0.022, 0))], 0.0085, "black", n=14)
+    m.flat([v + Vector((0, -0.022, 0)) for v in disc_pts(x, z, 0.0085, 0.002, n=14)], "black", toward=EYE)
+    obj = m.finish([MATS["op"]])
+    e = empty(f"anim_{name}", base)
+    animate_trans(e, f"sim/cockpit/gyros/gyr_cage_ratio[{gyro}]", S.clamp([(0, (0, 0, 0)), (1, (0, -travel, 0))]))
+    EX.attach(obj, e)
+    hit(f"hit_{name}", base + Vector((0, -0.016, 0)), (0.024, 0.030, 0.024), "command", "hand", tooltip,
+        command=command)
 
 
 SWITCH_ROW = [   # (column, dataref or None, tooltip) - matches the plate labels left to right
@@ -621,12 +878,20 @@ SWITCH_ROW = [   # (column, dataref or None, tooltip) - matches the plate labels
 
 
 def controls():
-    # switch row
+    # caging knobs of the two artificial horizons (gyro enum: vac1 = 4, vac2 = 5)
+    for side, gyro, cmd in (("L", 4, "sim/instruments/ah_cage"), ("R", 5, "sim/instruments/ah_cage_copilot")):
+        ai = next(g for g in S.GAUGES if g["id"] == f"ai_{side}")
+        x, z = ai["pos"]
+        cage_knob(f"ai_cage_{side}", x + 0.050, z - 0.068, gyro, cmd,
+                  "Horizon caging knob - click to cage / uncage (re-erects the gyro after aerobatics)")
+    # switch row: columns of the plate on the switch box (between its ON and EI rows)
+    (px, pz), (pw, ph) = next((c, wh) for pid, _, c, wh, _ in S.PLATES if pid == "switch_panel")
     for col, path, tip in SWITCH_ROW:
-        x = -0.15 * 0.92 + 0.30 * 0.92 * (col + 0.5) / 13
-        toggle_lever(f"sw_{col:02d}", x, -0.075, path, tip)
+        x = px - pw / 2 * 0.92 + pw * 0.92 * (col + 0.5) / 13
+        toggle_lever(f"sw_{col:02d}", x, pz - 0.30 * ph / 2, path, tip, length=0.014)
     # ignition panel: magnetos 0-M1-M2-M1+M2, TASAVIRTA (DC master), KAYNNISTYS (starter)
-    mx, mz = -0.040, -0.172
+    iz = next(c for pid, _, c, _, _ in S.PLATES if pid == "ign_panel")[1] - 0.002
+    mx, mz = -0.040, iz
     m = Mesh("magneto_knob")
     m.tube([P(mx, mz, 0.002), P(mx, mz, 0.016)], 0.012, "black", n=16)
     m.flat(disc_pts(mx, mz, 0.012, 0.016, n=16), "black", toward=EYE)
@@ -638,21 +903,31 @@ def controls():
     hit("hit_magneto", P(mx, mz, 0.010), (0.034, 0.024, 0.034), "command_knob", "rotate_small",
         "Magnetos 0 - M1 - M2 - M1+M2", positive_command="sim/magnetos/magnetos_up_1",
         negative_command="sim/magnetos/magnetos_down_1")
-    toggle_lever("sw_tasavirta", 0.012, -0.172, "sim/cockpit2/switches/avionics_power_on", "TASAVIRTA - DC power")
-    sx, sz = 0.058, -0.172
+    toggle_lever("sw_tasavirta", 0.012, iz, "sim/cockpit2/switches/avionics_power_on", "TASAVIRTA - DC power")
+    sx, sz = 0.058, iz
     m = Mesh("starter_button")
     m.tube([P(sx, sz, 0.002), P(sx, sz, 0.010)], 0.009, "black", n=14)
-    m.flat(disc_pts(sx, sz, 0.009, 0.010, n=14), "lamp_red", toward=EYE)
+    m.flat(disc_pts(sx, sz, 0.009, 0.010, n=14), "black", toward=EYE)
+    ring(m, sx, sz, 0.0092, 0.0125, 0.0025, "tube", n=20)
     m.finish([MATS["op"]])
     hit("hit_starter", P(sx, sz, 0.008), (0.024, 0.020, 0.024), "command", "button",
         "KAYNNISTYS - starter (hold)", command="sim/starters/engage_starter_1")
-    # pull knobs: parking brake, cabin heat (static), windshield heat, carb heat
-    pull_knob("park_brake", 0.150, -0.160, "sim/cockpit2/controls/parking_brake_ratio", "PYSAKOINTIJARRU - parking brake")
-    pull_knob("cabin_heat", 0.123, -0.195, None, "")
-    pull_knob("ws_heat", 0.177, -0.195, "sim/cockpit2/ice/ice_window_heat_on", "TUULILASIN LAMMITYS - windshield heat")
-    pull_knob("carb_heat", 0.275, -0.142, "sim/cockpit2/engine/actuators/carb_heat_ratio[0]",
-              "SUUTTIMEN IMUILMA - carburettor heat", colour="black")
-    # fuel selector POLTTOAINE: face + chicken-head pointer, four click zones
+    # pull knobs on the black brake box: parking brake (small, under its heading), cabin heat (static) and
+    # windshield heat (white, along the bottom edge)
+    (bx, bz), (bw, bh) = next((c, wh) for pid, _, c, wh, _ in S.PLATES if pid == "brake_placard")
+    pull_knob("park_brake", bx, bz + 0.36 * bh / 2, "sim/cockpit2/controls/parking_brake_ratio",
+              "PYSAKOINTIJARRU - parking brake", colour="black", r=0.0065, travel=0.018)
+    hz = S.PANELS["brake_box"]["box"][1] + 0.014
+    pull_knob("cabin_heat", bx - 0.48 * bw / 2, hz, None, "")
+    pull_knob("ws_heat", bx + 0.48 * bw / 2, hz, "sim/cockpit2/ice/ice_window_heat_on", "TUULILASIN LAMMITYS - windshield heat")
+    with depth(S.D_LOWER):           # carb heat and fuel selector sit on the lower panel, left of the throttle
+        pull_knob("carb_heat", *S.CARB_KNOB, "sim/cockpit2/engine/actuators/carb_heat_ratio[0]",
+                  "SUUTTIMEN IMUILMA - carburettor heat", colour="black")
+        fuel_selector()
+
+
+def fuel_selector():
+    """POLTTOAINE: face + chicken-head pointer, four click zones."""
     fx, fz = S.FUEL_SELECTOR["pos"]
     fr = S.FUEL_SELECTOR["r"]
     m = Mesh("fuel_selector_face")
@@ -730,27 +1005,45 @@ def quadrant(m_op):
     """Engine controls and the centre console, after photos SF-8 (throttle quadrant on the lower panel, left
     of the magneto panel) and cabin_1 (behind the nose-wheel housing, a drum quadrant between the seats:
     trim wheel on its side, curved guide plates, flap and gear levers)."""
-    # ---- engine quadrant on the lower panel
+    # ---- engine quadrant on the lower panel (photo SF-8: a tall curved dark housing, KAASU = throttle, black
+    # knobs - the throttle's a big crosswise cylinder)
+    zp, dp, R, A = -0.270, -0.005, 0.150, 15          # lever pivot (z, d), housing radius, lever travel +-A deg
+    x0, x1, zb = -0.192, -0.108, -0.262
+    arc = [(dp + R * math.sin(math.radians(a)), zp + R * math.cos(math.radians(a))) for a in range(-12, 37, 4)]
+    prof = [(S.D_LOWER, zb), (arc[-1][0], zb)] + arc[::-1] + [(S.D_LOWER, arc[0][1])]
     m = Mesh("pedestal")
-    m.box(P(-0.135, -0.205, 0.025), (0.085, 0.05, 0.075), "panel_dark")
+    for x, side in ((x0, -1), (x1, 1)):
+        m.flat([P(x, z, d) for d, z in prof], "panel_grey", toward=P(x + side, -0.2, 0.03))
+    pc = P(0.5 * (x0 + x1), zp, dp)
+    for (da, za), (db, zb_) in zip(prof[1:], prof[2:]):
+        m.flat([P(x0, za, da), P(x1, za, da), P(x1, zb_, db), P(x0, zb_, db)], "panel_grey", away=pc)
+    for lx in (-0.175, -0.150, -0.125):                         # lever slots along the arc
+        for (da, za), (db, zb_) in zip(arc[1:-2], arc[2:-1]):
+            m.flat([P(lx - 0.003, za, da + 0.0006), P(lx + 0.003, za, da + 0.0006),
+                    P(lx + 0.003, zb_, db + 0.0006), P(lx - 0.003, zb_, db + 0.0006)], "black", away=pc)
     m.finish([m_op])
-    levers = [("throttle", -0.160, "sim/cockpit2/engine/actuators/throttle_ratio_all", "black"),
-              ("prop", -0.135, "sim/cockpit2/engine/actuators/prop_ratio_all", "lever_blue"),
-              ("mixture", -0.110, "sim/cockpit2/engine/actuators/mixture_ratio_all", "lever_red")]
-    off = Vector((0, -0.03, 0.09))
-    for name, x, path, knob in levers:
-        pivot = P(x, -0.215, 0.03)
+    levers = [("throttle", -0.175, "sim/cockpit2/engine/actuators/throttle_ratio_all", 0.011, 0.034),
+              ("prop", -0.150, "sim/cockpit2/engine/actuators/prop_ratio_all", 0.0075, 0.018),
+              ("mixture", -0.125, "sim/cockpit2/engine/actuators/mixture_ratio_all", 0.0075, 0.018)]
+    off = Matrix.Rotation(math.radians(12), 3, "X") @ Vector((0, 0, 0.170))      # leans 12 deg aft at mid travel
+    for name, x, path, kr, kl in levers:
+        pivot = P(x, zp, dp)
         m = Mesh(f"lever_{name}")
         top = pivot + off
-        m.tube([pivot, top], 0.005, "metal", n=6)
-        m.box(top + Vector((0, 0, 0.004)), (0.018, 0.018, 0.026) if name != "throttle" else (0.03, 0.022, 0.03),
-              knob)
+        m.tube([pivot, top], 0.004, "metal", n=6)
+        c = top + off.normalized() * kr * 0.8
+        ends = [c + Vector((-kl / 2, 0, 0)), c + Vector((kl / 2, 0, 0))]
+        m.tube(ends, kr, "black", n=14)
+        for e_, sgn in zip(ends, (-1, 1)):
+            ring_ = [e_ + Vector((0, kr * math.cos(2 * math.pi * i / 14), kr * math.sin(2 * math.pi * i / 14)))
+                     for i in range(14)]
+            m.flat(ring_, "black", toward=e_ + Vector((sgn, 0, 0)))
         obj = m.finish([m_op])
         e = empty(f"anim_lever_{name}", pivot)
-        EX.animate(e, path, [(0, 22), (1, -22)], (1, 0, 0))
+        EX.animate(e, path, [(0, A), (1, -A)], (1, 0, 0))
         EX.attach(obj, e)
-        k0 = pivot + Matrix.Rotation(math.radians(22), 3, "X") @ off        # knob at 0
-        k1 = pivot + Matrix.Rotation(math.radians(-22), 3, "X") @ off       # knob at 1
+        k0 = pivot + Matrix.Rotation(math.radians(A), 3, "X") @ off         # knob at 0
+        k1 = pivot + Matrix.Rotation(math.radians(-A), 3, "X") @ off        # knob at 1
         c, d = (k0 + k1) / 2, k1 - k0
         tips = {"throttle": "KAASU - throttle", "prop": "Propeller rpm", "mixture": "Mixture"}
         hit(f"hit_lever_{name}", c, (0.022, abs(d.y) + 0.030, abs(d.z) + 0.030), "drag_axis", "hand", tips[name],
@@ -845,36 +1138,180 @@ def materials():
     return MATS["op"], MATS["cut"]
 
 
+def split_cabin():
+    """Move every static face drawn in a CABIN_COLOURS swatch into one object 'cabin' (collection Cabin) with a
+    material per colour, so it can get its own UV layout and a painted texture (tools/paint_cabin.py).
+    Animated parts (levers, sticks, knobs) stay in the atlas: their faces keep the flat palette colours."""
+    key = lambda u, v: (round(u * 4096), round(v * 4096))
+    swatch = {key(*pal(c)): c for c in CABIN_COLOURS}
+    mats = {}
+    for c in CABIN_COLOURS:
+        m = bpy.data.materials.new(f"cab_{c}")
+        m.use_nodes = True
+        m.diffuse_color = (*[(v / 255) ** 2.2 for v in S.PALETTE[c][1]], 1.0)     # preview renders only
+        mats[c] = m
+    pieces = []
+    for obj in list(EX.collection(COLL).objects):
+        if obj.type != "MESH" or obj.parent is not None:
+            continue
+        me = obj.data
+        uv = me.uv_layers.active.data
+        sel = {}
+        for poly in me.polygons:
+            ks = {key(*uv[li].uv) for li in poly.loop_indices}
+            if len(ks) == 1 and next(iter(ks)) in swatch:
+                sel[poly.index] = swatch[next(iter(ks))]
+        if not sel:
+            continue
+        piece = obj.copy()
+        piece.data = me.copy()
+        piece.name = obj.name + "__cabin"
+        EX.collection(CABIN).objects.link(piece)
+        used = sorted(set(sel.values()))
+        piece.data.materials.clear()
+        for c in used:
+            piece.data.materials.append(mats[c])
+        for target, keep in ((piece, True), (obj, False)):
+            bm = bmesh.new()
+            bm.from_mesh(target.data)
+            bm.faces.ensure_lookup_table()
+            for f in bm.faces:
+                if keep and f.index in sel:
+                    f.material_index = used.index(sel[f.index])
+            doomed = [f for f in bm.faces if (f.index in sel) != keep]
+            bmesh.ops.delete(bm, geom=doomed, context="FACES")
+            bm.to_mesh(target.data)
+            bm.free()
+        if not obj.data.polygons:
+            bpy.data.objects.remove(obj)
+        pieces.append(piece)
+    bpy.context.view_layer.update()
+    for o in bpy.context.scene.objects:
+        o.select_set(o in pieces)
+    bpy.context.view_layer.objects.active = pieces[0]
+    bpy.ops.object.join()
+    cabin = bpy.context.view_layer.objects.active
+    cabin.name = "cabin"
+    return cabin
+
+
+def unwrap_cabin(cabin):
+    # the Mesh helper never shares vertices: weld coincident ones so walls / boxes unwrap as connected surfaces
+    bm = bmesh.new()
+    bm.from_mesh(cabin.data)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-4)
+    bm.to_mesh(cabin.data)
+    bm.free()
+    bpy.context.view_layer.update()
+    for o in bpy.context.scene.objects:
+        o.select_set(o == cabin)
+    bpy.context.view_layer.objects.active = cabin
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.uv.smart_project(angle_limit=math.radians(50), island_margin=0.002, area_weight=0.0,
+                             correct_aspect=True, scale_to_bounds=False)
+    bpy.ops.uv.pack_islands(rotate=True, margin=0.002)
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+
+def bake_cabin_ao(cabin, path: Path, size=2048, samples=96, distance=0.35):
+    """Ambient occlusion of the cabin surfaces, everything visible in the cockpit as occluders (click boxes off)."""
+    scn = bpy.context.scene
+    scn.render.engine = "CYCLES"
+    try:
+        prefs = bpy.context.preferences.addons["cycles"].preferences
+        prefs.compute_device_type = "METAL"
+        prefs.get_devices()
+        for d in prefs.devices:
+            d.use = True
+        scn.cycles.device = "GPU"
+    except Exception as exc:
+        print("AO bake on CPU:", exc)
+    scn.cycles.samples = samples
+    if scn.world is None:
+        scn.world = bpy.data.worlds.new("World")
+    scn.world.light_settings.distance = distance
+    img = bpy.data.images.new("cabin_ao", size, size, alpha=False)
+    for m in cabin.data.materials:
+        node = m.node_tree.nodes.new("ShaderNodeTexImage")
+        node.image = img
+        m.node_tree.nodes.active = node
+    for o in EX.collection(HITS).objects:
+        o.hide_render = True
+    bpy.context.view_layer.update()
+    for o in bpy.context.scene.objects:
+        o.select_set(o == cabin)
+    bpy.context.view_layer.objects.active = cabin
+    bpy.ops.object.bake(type="AO", margin=8, use_clear=True)
+    img.filepath_raw = str(path)
+    img.file_format = "PNG"
+    img.save()
+    for o in EX.collection(HITS).objects:
+        o.hide_render = False
+    print("baked cabin AO ->", path)
+
+
+def dump_cabin(cabin, path: Path):
+    """Per triangle: UVs, world position, normal, colour (material) -> tools/paint_cabin.py."""
+    import numpy as np
+    me = cabin.data
+    me.calc_loop_triangles()
+    uv = me.uv_layers.active.data
+    mw = cabin.matrix_world
+    nm = mw.to_3x3().inverted().transposed()
+    cn = me.corner_normals
+    mats = [m.name[4:] for m in me.materials]               # "cab_seat" -> "seat"
+    uv_l, pos_l, nrm_l, mat_l = [], [], [], []
+    for lt in me.loop_triangles:
+        uv_l.append([tuple(uv[li].uv) for li in lt.loops])
+        pos_l.append([tuple(mw @ me.vertices[v].co) for v in lt.vertices])
+        nrm_l.append([tuple((nm @ cn[li].vector).normalized()) for li in lt.loops])
+        mat_l.append(lt.material_index)
+    np.savez_compressed(path, uv=np.array(uv_l, np.float32), pos=np.array(pos_l, np.float32),
+                        nrm=np.array(nrm_l, np.float32), obj=np.zeros(len(uv_l), np.int16),
+                        mat=np.array(mat_l, np.int16), names=np.array(["cabin"]), mats=np.array(mats))
+    print("dumped", len(uv_l), "cabin triangles to", path)
+
+
 def export():
-    for name, layer_name, etype in ((COLL, "objects/safir_interior", "aircraft"),
-                                    (HITS, "Saab 91D Safir_cockpit", "cockpit")):
+    for name, layer_name, etype, tex in ((COLL, "objects/safir_interior", "aircraft", "safir_cockpit.png"),
+                                         (CABIN, "objects/safir_cabin", "aircraft", "safir_cabin.png"),
+                                         (HITS, "Saab 91D Safir_cockpit", "cockpit", "safir_cockpit.png")):
         coll = bpy.data.collections[name]
         coll.xplane.is_exportable_collection = True
         layer = coll.xplane.layer
         layer.name = layer_name
         layer.export_type = etype
-        layer.texture = "safir_cockpit.png"            # exporter adds "../" for the objects/ subfolder
+        layer.texture = tex                             # exporter adds "../" for the objects/ subfolder
         layer.texture_normal = layer.texture.replace(".png", "_NML.png")
         layer.normal_metalness = True
     bpy.ops.wm.save_as_mainfile(filepath=str(EX.OUT / "safir_cockpit.blend"))
     bpy.ops.export.xplane_obj(filepath=str(EX.AIRCRAFT / "x.obj"))
-    print("exported", EX.AIRCRAFT / "objects/safir_interior.obj", "and", EX.AIRCRAFT / "Saab 91D Safir_cockpit.obj")
+    print("exported", EX.AIRCRAFT / "objects/safir_interior.obj", "safir_cabin.obj and", EX.AIRCRAFT / "Saab 91D Safir_cockpit.obj")
+
+
+def arg(name, default):
+    return ARGS[ARGS.index(name) + 1] if name in ARGS else default
 
 
 def render_pilot_view():
     scn = bpy.context.scene
+    for o in EX.collection(HITS).objects:          # click boxes are invisible in X-Plane
+        o.hide_render = True
     scn.render.engine = "BLENDER_WORKBENCH"
-    scn.display.shading.light = "FLAT"
+    scn.display.shading.light = "STUDIO"
     scn.display.shading.color_type = "TEXTURE"
+    scn.display.shading.show_shadows = True
+    scn.display.shading.show_cavity = True
     scn.render.resolution_x, scn.render.resolution_y = 1600, 1000
     cam = bpy.data.objects.new("pilot_cam", bpy.data.cameras.new("pilot_cam"))
     scn.collection.objects.link(cam)
-    cam.data.lens = 22
-    cam.location = EYE
-    target = Vector((-0.12, PY, 0.02))
-    cam.rotation_euler = (target - EYE).to_track_quat("-Z", "Z").to_euler()
+    cam.data.lens = float(arg("--lens", "22"))
+    cam.location = Vector(map(float, arg("--cam", ",".join(map(str, EYE))).split(",")))
+    target = Vector(map(float, arg("--look", f"-0.12,{PY},0.02").split(",")))
+    cam.rotation_euler = (target - cam.location).to_track_quat("-Z", "Y").to_euler()
     scn.camera = cam
-    scn.render.filepath = str(EX.OUT / "cockpit_pilot_view.png")
+    scn.render.filepath = arg("--out", str(EX.OUT / "cockpit_pilot_view.png"))
     bpy.ops.render.render(write_still=True)
 
 
@@ -890,6 +1327,11 @@ def main():
     pedals(m_op)
     quadrant(m_op)
     EX.OUT.mkdir(exist_ok=True)
+    cabin = split_cabin()
+    unwrap_cabin(cabin)
+    if "--export" in ARGS:
+        bake_cabin_ao(cabin, EX.OUT / "cabin_ao.png")
+        dump_cabin(cabin, EX.OUT / "cabin_bake.npz")
     if "--render" in ARGS:
         render_pilot_view()
     if "--export" in ARGS:
